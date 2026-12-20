@@ -1,4 +1,5 @@
 #include "kern_vbt.hpp"
+#include "kern_display13_firmware.hpp"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -98,6 +99,40 @@ int main(int argc,char **argv){
   auto b=table({p});auto q=parse(b.data(),b.size(),Family::TigerLake);assert(q.valid()&&!q.hdmi(3).hdmi);
  }
  auto dup=table({{0x60d2,1,2},{0x60d2,7,2}});assert(parse(dup.data(),dup.size(),Family::TigerLake).status==Status::Conflict);
+ // ADL-P/N laptop firmware lists several children per DDI. Resolve it like
+ // i915 (first record wins, an internal panel record never loses its DDI) so
+ // the panel and wiring are admitted; TGL and ADL-S keep strict rejection.
+ for(auto family:{Family::AlderLakeP,Family::AlderLakeN,Family::RaptorLakeP}) {
+  auto d=parse(dup.data(),dup.size(),family);
+  assert(d.valid() && d.present==2 && d.duplicate==2 && d.port[1].dvo==1 && d.hdmi(3).hdmi==2);
+  // Identical records are not a disagreement.
+  auto same=table({{0x60d2,7,2},{0x60d2,7,2}});
+  auto sp=parse(same.data(),same.size(),family);assert(sp.valid() && sp.duplicate==0 && sp.present==2);
+  // Reported shape: eDP on A, HDMI on B, and a further DP record for B.
+  auto laptop=table({{0x1806,10,0x30,0x40,0xc0,0},{0x60d2,7,2,0x10,0xc0,0},{0x68c6,7,0,0x10,0xc0,0}});
+  auto l=parse(laptop.data(),laptop.size(),family);
+  assert(l.valid() && l.present==3 && l.duplicate==2 && l.unmapped==0);
+  assert(l.port[0].internal() && l.port[0].dp() && l.port[0].aux==0x40);
+  assert(l.port[1].type==0x60d2 && l.port[1].fixedTMDS() && !(l.ambiguous&2) && (l.ambiguous&1));
+  const auto wiring=display13Fixed(l,Display13OutputWiring::Physical,family);
+  assert(wiring.valid && wiring.hdmi==2 && wiring.ddc[1]==2 && wiring.described());
+  // Order independence for the panel: an internal record is never displaced.
+  auto edpFirst=table({{0x1806,10,0x30,0x40,0xc0,0},{0x60d2,0,1,0,0xc0,0}});
+  auto ef=parse(edpFirst.data(),edpFirst.size(),family);
+  assert(ef.valid() && ef.present==1 && ef.duplicate==1 && ef.port[0].type==0x1806 && ef.port[0].internal());
+  auto edpLast=table({{0x60d2,0,1,0,0xc0,0},{0x1806,10,0x30,0x40,0xc0,0}});
+  auto el=parse(edpLast.data(),edpLast.size(),family);
+  assert(el.valid() && el.present==1 && el.duplicate==1 && el.port[0].type==0x1806 && el.port[0].internal());
+  assert(el.ambiguous&1); // eDP is never fixed TMDS
+  // Two different panel records: first wins instead of losing the table.
+  auto twoPanels=table({{0x1806,10,0x30,0x40,0xc0,0},{0x1806,10,0x31,0x40,0xc0,0}});
+  auto tp=parse(twoPanels.data(),twoPanels.size(),family);
+  assert(tp.valid() && tp.duplicate==1 && tp.port[0].ddc==0x30);
+  // Strict families do not change behavior for the same table.
+  for(auto strict:{Family::TigerLake,Family::AlderLakeS}) {
+   auto sd=parse(laptop.data(),laptop.size(),strict);assert(sd.status==Status::Conflict && sd.duplicate==0);
+  }
+ }
  for(size_t len=0;len<bytes.size();++len)assert(!parse(bytes.data(),len,Family::TigerLake).valid());
  // An otherwise valid firmware table can carry a stale checksum. Do not
  // lose its actual connector wiring or silently normalize the source data.
@@ -127,6 +162,9 @@ int main(int argc,char **argv){
  assert(!region(op.data(),8191,0x80000000).valid);
  // Deterministic bounded mutation sweep: no reads outside declared buffers.
  unsigned seed=7;for(unsigned n=0;n<2000;++n){auto b=bytes;seed=seed*1664525+1013904223;b[seed%b.size()]^=uint8_t(seed>>24);checksum(b);(void)parse(b.data(),b.size(),Family::TigerLake);}
+ // The same sweep over a duplicate-bearing ADL-P table exercises resolution.
+ auto dupLaptop=table({{0x1806,10,0x30,0x40,0xc0,0},{0x60d2,7,2,0x10,0xc0,0},{0x68c6,7,0,0x10,0xc0,0}});
+ for(unsigned n=0;n<2000;++n){auto b=dupLaptop;seed=seed*1664525+1013904223;b[seed%b.size()]^=uint8_t(seed>>24);checksum(b);(void)parse(b.data(),b.size(),Family::AlderLakeP);}
  // Optional panel blocks: malformed/missing panel data cannot remove HDMI.
  auto panelTable=table({{0x78C6,10,0,0x40},{0x60D2,1,2}});
  auto append=[](std::vector<uint8_t>&b,unsigned id,unsigned n) {
