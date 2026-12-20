@@ -29,6 +29,7 @@ struct Ports {
     uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
     uint32_t checksum {};
     uint32_t isolatedTGLPanelAUX {}; // Direct Combo eDP AUX routes in a conflicting table.
+    uint32_t duplicate {}; // DDIs with disagreeing child records that were resolved (ADL-P/N only).
     struct Panel {
         bool valid {},lowSwing {},hobl {};
         uint32_t type {},ddi {PortCount};
@@ -229,6 +230,15 @@ inline uint32_t ddi(Family family,uint32_t dvo) {
     }
     return PortCount;
 }
+// Record one BDB child device as the owner of physical DDI d. Used for the
+// first claim and for an internal panel record superseding an external one.
+inline void claimDDI(Ports &r,const uint8_t **records,uint16_t &panelHandle,unsigned d,
+                     const uint8_t *c,uint16_t type) {
+    records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
+    auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
+    r.present|=1U<<d;
+    if(q.fixedTMDS())r.ambiguous&=~(1U<<d);else r.ambiguous|=1U<<d;
+}
 inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr) {
     Ports r;
     if(!data || !length)return r;
@@ -267,6 +277,13 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
     if(stride<38 || stride>64 || (childBytes-5)%stride)return r;
     const uint8_t *records[PortCount] {};uint16_t panelHandle=0;
     uint32_t conflictingDDIs=0;
+    // ADL-P/N laptop firmware routinely lists several child records for one
+    // DDI (for example HDMI and DP variants of Combo B, or a placeholder next
+    // to eDP). Like i915, resolve that deterministically instead of rejecting
+    // the whole table, otherwise no panel or wiring is admitted and the
+    // accelerator never starts. TGL and ADL-S keep strict conflict handling.
+    const auto adapter=displayAdapter(family);
+    const bool resolveDuplicates=adapter==DisplayAdapter::ADLP || adapter==DisplayAdapter::ADLN;
     uint32_t comboAUXClaims[2] {};
     // VBT AUX selector encodings, indexed by physical Tiger Lake Combo DDI.
     constexpr uint8_t comboAUXSelector[]={0x40,0x10};
@@ -285,13 +302,19 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            conflictingDDIs|=1U<<d;
+            if(!resolveDuplicates) {
+                conflictingDDIs|=1U<<d;
+                continue;
+            }
+            // Keep the first record (i915 behavior), except that an internal
+            // panel record must never lose its DDI to an external one. Two
+            // different panel records keep the first. The disagreement is
+            // retained for diagnosis; firmware bytes are never rewritten.
+            r.duplicate|=1U<<d;
+            if((type&0x1000) && !r.port[d].internal())claimDDI(r,records,panelHandle,d,c,type);
             continue;
         }
-        records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
-        auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
-        r.present|=1U<<d;
-        if(!q.fixedTMDS())r.ambiguous|=1U<<d;
+        claimDDI(r,records,panelHandle,d,c,type);
     }
     if(conflictingDDIs) {
         // Whole-board facts still require a consistent table. An eDP AUX
